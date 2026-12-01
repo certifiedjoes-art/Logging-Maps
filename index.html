@@ -256,6 +256,40 @@ async function idbDeleteMapImageBlob(mapId) {
     });
   } catch (e) {}
 }
+// Download one map picture with progress. If the same picture is already
+// being downloaded (the listener fires again while one is running), the
+// second caller just waits for the first instead of starting a copy.
+const __mapDownloads = new Map();
+function downloadMapImage(entry, onProgress) {
+  const key = entry.id + '|' + entry.imageUrl;
+  if (__mapDownloads.has(key)) return __mapDownloads.get(key);
+  const p = (async () => {
+    const resp = await fetch(entry.imageUrl);
+    if (!resp.ok) throw new Error('http ' + resp.status);
+    const total = Number(resp.headers.get('content-length')) || 0;
+    if (!resp.body || !resp.body.getReader || !total) {
+      const blob = await resp.blob();
+      onProgress && onProgress(100);
+      return blob;
+    }
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      got += value.length;
+      onProgress && onProgress(Math.min(99, Math.round((got / total) * 100)));
+    }
+    onProgress && onProgress(100);
+    return new Blob(chunks, { type: resp.headers.get('content-type') || 'image/png' });
+  })();
+  __mapDownloads.set(key, p);
+  const clear = () => __mapDownloads.delete(key);
+  p.then(clear, clear);
+  return p;
+}
 function useMapImageSrc(map) {
   const [src, setSrc] = React.useState(null);
   React.useEffect(() => {
@@ -271,7 +305,7 @@ function useMapImageSrc(map) {
       }
     })();
     return () => { cancelled = true; if (createdUrl) URL.revokeObjectURL(createdUrl); };
-  }, [map && map.id]);
+  }, [map && map.id, map && map.ver]);
   return src;
 }
 
@@ -1116,7 +1150,7 @@ function FolderTile({ name, count, onOpen, children }) {
 }
 
 // ---------- Settings panel: manage maps, clear trail, units ----------
-function SettingsPanel({ harderStatus, mapFolders, maps, onDeleteMap, onRenameMap, onSelectMap, selectedMapId, onCalibrate, trailPaused, onToggleTrailPaused, onClearTrail, unit, onSetUnit, authUser, onSignOut, onUploadShared, uploadingShared, uploadError, onClose }) {
+function SettingsPanel({ harderStatus, mapDlPct, mapFolders, maps, onDeleteMap, onRenameMap, onSelectMap, selectedMapId, onCalibrate, trailPaused, onToggleTrailPaused, onClearTrail, unit, onSetUnit, authUser, onSignOut, onUploadShared, uploadingShared, uploadError, onClose }) {
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [confirmClearTrail, setConfirmClearTrail] = useState(false);
   const [showLogin, setShowLogin] = useState(false);
@@ -1175,7 +1209,7 @@ function SettingsPanel({ harderStatus, mapFolders, maps, onDeleteMap, onRenameMa
                     <button onClick={() => onSelectMap(m.id)} className="text-left flex-1 min-w-0">
                       <span className="text-sm font-semibold block truncate">{m.name}{m.shared ? ' 🌐' : ''}{m.harder ? ' 🔗' : ''}</span>
                       <span className="text-xs" style={{ color: COLORS.accent }}>
-                        {m.shared ? 'Shared — synced automatically' : ''}{m.harder ? 'Linked from Harder app' : ''}{(m.shared || m.harder) && ' · '}
+                        {m.shared ? 'Shared — synced automatically' : ''}{m.harder ? (mapDlPct && mapDlPct[m.id] != null ? `Downloading… ${mapDlPct[m.id]}%` : 'Linked from Harder app') : ''}{(m.shared || m.harder) && ' · '}
                         {m.geoCorners ? '🛰️ Georeferenced' : (isMapGeoreferenced(m) ? '🗺️ Georeferenced (manual)' : '⬜ Not calibrated yet')}
                       </span>
                     </button>
@@ -1433,8 +1467,11 @@ function App() {
   const [harderPins, setHarderPins] = useState(() => cacheGet('harderPins', []));
   const [harderLines, setHarderLines] = useState(() => cacheGet('harderLines', []));
   const [harderStatus, setHarderStatus] = useState('');
+  const [mapDlPct, setMapDlPct] = useState({}); // mapId -> 0-100 while its picture is downloading
   const [mapFolders, setMapFolders] = useState(() => cacheGet('mapFolders', []));
   useEffect(() => { cacheSet('mapFolders', mapFolders); }, [mapFolders]);
+  // Ask iOS to keep downloaded maps instead of clearing them when space is short.
+  useEffect(() => { try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {} }, []);
   useEffect(() => { cacheSet('harderPins', harderPins); }, [harderPins]);
   useEffect(() => { cacheSet('harderLines', harderLines); }, [harderLines]);
 
@@ -1448,30 +1485,39 @@ function App() {
     const mapRef = db.ref('mapRecords');
     const mapH = mapRef.on('value', (snap) => {
       setHarderStatus('ok');
-      const entries = Object.values(snap.val() || {}).filter((m) => m && m.isPublic && typeof m.imageUrl === 'string' && /^https?:/.test(m.imageUrl) && m.imageWidth && m.imageHeight);
-      (async () => {
-        for (const entry of entries) {
-          const cacheKey = 'harderver:' + entry.id;
-          if (cacheGet(cacheKey, null) === entry.imageUrl) continue;
+      const entries = Object.values(snap.val() || {}).filter((m) => m && m.isPublic && typeof m.imageUrl === 'string' && /^https?:/.test(m.imageUrl) && m.imageWidth && m.imageHeight)
+        .sort((x, y) => String(y.addedAt || '').localeCompare(String(x.addedAt || '')));
+      // 1) List every map right away. Maps whose picture is still on its way
+      //    show "Downloading…"; ones already saved on this iPad open instantly.
+      setMaps((prev) => {
+        const others = prev.filter((m) => !m.harder && !entries.some((e) => e.id === m.id));
+        const linked = entries.map((e) => ({
+          id: e.id, name: e.name, harder: true,
+          imageWidth: e.imageWidth, imageHeight: e.imageHeight,
+          geoCorners: e.geoCorners || null, geoBBoxFraction: e.geoBBoxFraction || null,
+          refPoints: toArr(e.refPoints), addedAt: e.addedAt, folderId: e.folderId || null,
+          ver: cacheGet('harderver:' + e.id, null),
+        }));
+        return [...others, ...linked];
+      });
+      // 2) Download what is missing or changed, three at a time. A big or slow
+      //    map no longer holds up the others; each one opens as soon as it lands.
+      const todo = entries.filter((e) => cacheGet('harderver:' + e.id, null) !== e.imageUrl);
+      let next = 0;
+      const worker = async () => {
+        while (next < todo.length) {
+          const entry = todo[next++];
+          setMapDlPct((m) => ({ ...m, [entry.id]: 0 }));
           try {
-            const resp = await fetch(entry.imageUrl);
-            if (!resp.ok) continue;
-            const blob = await resp.blob();
+            const blob = await downloadMapImage(entry, (pct) => setMapDlPct((m) => (m[entry.id] === pct ? m : { ...m, [entry.id]: pct })));
             await idbSetMapImageBlob(entry.id, blob);
-            cacheSet(cacheKey, entry.imageUrl);
-          } catch (e) { continue; }
+            cacheSet('harderver:' + entry.id, entry.imageUrl);
+            setMaps((prev) => prev.map((m) => (m.id === entry.id ? { ...m, ver: entry.imageUrl } : m)));
+          } catch (e) { /* try again next time the list updates */ }
+          setMapDlPct((m) => { const n = { ...m }; delete n[entry.id]; return n; });
         }
-        setMaps((prev) => {
-          const others = prev.filter((m) => !m.harder && !entries.some((e) => e.id === m.id));
-          const linked = entries.filter((e) => cacheGet('harderver:' + e.id, null) === e.imageUrl || prev.some((m) => m.id === e.id)).map((e) => ({
-            id: e.id, name: e.name, harder: true,
-            imageWidth: e.imageWidth, imageHeight: e.imageHeight,
-            geoCorners: e.geoCorners || null, geoBBoxFraction: e.geoBBoxFraction || null,
-            refPoints: toArr(e.refPoints), addedAt: e.addedAt, folderId: e.folderId || null,
-          }));
-          return [...others, ...linked];
-        });
-      })();
+      };
+      Promise.all([worker(), worker(), worker()]);
     }, onErr);
     subs.push(() => mapRef.off('value', mapH));
 
@@ -1705,6 +1751,13 @@ function App() {
 
   return (
     <div style={{ height: '100%', position: 'relative', color: COLORS.ink, fontFamily: 'Inter, sans-serif' }}>
+      {currentMap && !currentMapImageSrc && mapDlPct[currentMap.id] != null && (
+        <div style={{ position: 'absolute', top: 'calc(env(safe-area-inset-top, 0px) + 64px)', left: 0, right: 0, zIndex: 40, display: 'flex', justifyContent: 'center', pointerEvents: 'none' }}>
+          <div style={{ background: 'rgba(27,31,25,0.9)', border: `1px solid ${COLORS.line}`, borderRadius: 12, padding: '10px 16px', fontSize: 14, color: COLORS.ink }}>
+            Downloading map… {mapDlPct[currentMap.id]}%
+          </div>
+        </div>
+      )}
       {/* Map fills the entire screen — everything else floats on top of it */}
       <div style={{ position: 'absolute', inset: 0 }}>
         <GestureMapViewport ref={viewportRef} disablePan={placingPin || measureMode || pencilMode || calibratingMap}
@@ -1900,6 +1953,7 @@ function App() {
       )}
       {showSettings && (
         <SettingsPanel
+          mapDlPct={mapDlPct}
           harderStatus={harderStatus}
           mapFolders={mapFolders}
           maps={maps}
