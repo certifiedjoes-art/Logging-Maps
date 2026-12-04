@@ -223,6 +223,11 @@ function idbOpenMapDB() {
     req.onerror = () => reject(req.error);
   });
 }
+// Tells the screen whether saving a map picture on this iPad worked (false = probably out of space).
+function reportStorage(ok) {
+  try { window.dispatchEvent(new CustomEvent('kioskstorage', { detail: { ok } })); } catch (e) {}
+}
+// Returns true only if the picture was really saved.
 async function idbSetMapImageBlob(mapId, blob) {
   try {
     const db = await idbOpenMapDB();
@@ -231,8 +236,50 @@ async function idbSetMapImageBlob(mapId, blob) {
       tx.objectStore('images').put(blob, mapId);
       tx.oncomplete = resolve;
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('save aborted'));
     });
-  } catch (e) {}
+    reportStorage(true);
+    return true;
+  } catch (e) {
+    reportStorage(false);
+    return false;
+  }
+}
+// Is this map's picture actually saved on the iPad right now? (The "saved" note kept in
+// localStorage can say yes while iOS has cleared the picture itself — so check the real thing.)
+async function idbHasMapImage(mapId) {
+  try {
+    const db = await idbOpenMapDB();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction('images', 'readonly');
+      const req = tx.objectStore('images').count(mapId);
+      req.onsuccess = () => resolve(req.result > 0);
+      req.onerror = () => reject(req.error);
+    });
+  } catch (e) { return false; }
+}
+// A location watch that looks after itself: it restarts when the app comes back to the front,
+// a few seconds after any error, and if no location has arrived for a while — so the blue dot and
+// the trail don't stay dead until the app is deleted and reinstalled. Same arguments as
+// navigator.geolocation.watchPosition; call .stop() to end it.
+function startResilientWatch(onPos, onErr, options) {
+  let id = null, stopped = false, retryTimer = null, lastFix = Date.now();
+  const clear = () => { if (id != null) { try { navigator.geolocation.clearWatch(id); } catch (e) {} id = null; } };
+  const begin = () => {
+    if (stopped || !navigator.geolocation) return;
+    clear();
+    lastFix = Date.now();
+    id = navigator.geolocation.watchPosition(
+      (pos) => { lastFix = Date.now(); onPos(pos); },
+      (err) => { if (onErr) onErr(err); clearTimeout(retryTimer); retryTimer = setTimeout(begin, 15000); },
+      options
+    );
+  };
+  const onVis = () => { if (document.visibilityState === 'visible') begin(); };
+  const dog = setInterval(() => { if (document.visibilityState === 'visible' && Date.now() - lastFix > 90000) begin(); }, 20000);
+  document.addEventListener('visibilitychange', onVis);
+  begin();
+  return { stop() { stopped = true; clearTimeout(retryTimer); clearInterval(dog); document.removeEventListener('visibilitychange', onVis); clear(); } };
 }
 async function idbGetMapImageBlob(mapId) {
   try {
@@ -305,7 +352,7 @@ function useMapImageSrc(map) {
       }
     })();
     return () => { cancelled = true; if (createdUrl) URL.revokeObjectURL(createdUrl); };
-  }, [map && map.id, map && map.ver]);
+  }, [map && map.id, map && map.ver, map && map.savedAt]);
   return src;
 }
 
@@ -1348,6 +1395,12 @@ function App() {
   const [unit, setUnit] = useState(() => cacheGet('unit', 'meters'));
   const [myLiveLocation, setMyLiveLocation] = useState(null);
   const [geoStatus, setGeoStatus] = useState({ state: 'waiting', accuracy: null }); // why there might be no blue dot
+  const [storageProblem, setStorageProblem] = useState(false); // true while saving a map picture is failing
+  useEffect(() => {
+    const on = (e) => setStorageProblem(!(e.detail && e.detail.ok));
+    window.addEventListener('kioskstorage', on);
+    return () => window.removeEventListener('kioskstorage', on);
+  }, []);
 
   const [placingPin, setPlacingPin] = useState(false);
   const [measureMode, setMeasureMode] = useState(false);
@@ -1374,7 +1427,7 @@ function App() {
   // Blue dot — runs continuously while the app is open.
   useEffect(() => {
     if (!navigator.geolocation) return;
-    const watchId = navigator.geolocation.watchPosition(
+    const watch = startResilientWatch(
       (pos) => {
         // The very first fix after the GPS radio wakes up is often a rough,
         // low-accuracy guess (cell-tower/network based) that can be way off
@@ -1393,7 +1446,7 @@ function App() {
       (err) => setGeoStatus({ state: err && err.code === 1 ? 'denied' : err && err.code === 2 ? 'unavailable' : 'timeout', accuracy: null }),
       { enableHighAccuracy: true, maximumAge: 0 }
     );
-    return () => navigator.geolocation.clearWatch(watchId);
+    return () => watch.stop();
   }, []);
 
   // Keep the screen awake while recording. A web app can't track GPS with the
@@ -1421,7 +1474,7 @@ function App() {
   useEffect(() => {
     if (trailPaused) return;
     if (!navigator.geolocation) return;
-    const watchId = navigator.geolocation.watchPosition(
+    const watch = startResilientWatch(
       (pos) => {
         // Same reasoning as the blue dot above — but here it matters even
         // more, since one bad point doesn't just misplace a dot, it draws a
@@ -1450,7 +1503,7 @@ function App() {
       () => {},
       { enableHighAccuracy: true, maximumAge: 0 }
     );
-    return () => navigator.geolocation.clearWatch(watchId);
+    return () => watch.stop();
   }, [trailPaused, activeTrackId]);
 
   // ---- Pins + lines on this iPad ----
@@ -1482,6 +1535,56 @@ function App() {
     const onErr = () => setHarderStatus('denied');
     const toArr = (raw) => (Array.isArray(raw) ? raw : Object.keys(raw || {}).sort((a, b) => a - b).map((k) => raw[k]));
 
+    // Keeps every map's picture saved on this iPad, quietly. A map counts as saved only if its
+    // picture is really in storage (not just a note saying so) — anything missing, changed or
+    // cleared by iOS is downloaded again, three at a time, and a failed download retries by
+    // itself with a growing wait. Runs when the map list changes, when the app comes back to the
+    // front, and when signal returns.
+    let harderEntries = [];
+    let ensureRunning = false, ensureAgain = false, ensureStopped = false, retryTimer = null, retryDelay = 20000;
+    const runEnsure = async () => {
+      if (ensureRunning) { ensureAgain = true; return; }
+      ensureRunning = true;
+      try {
+        do {
+          ensureAgain = false;
+          const todo = [];
+          for (const e of harderEntries) {
+            const marked = cacheGet('harderver:' + e.id, null) === e.imageUrl;
+            const present = marked ? await idbHasMapImage(e.id) : false;
+            if (!(marked && present)) todo.push(e);
+          }
+          let failed = 0;
+          let next = 0;
+          const worker = async () => {
+            while (next < todo.length && !ensureStopped) {
+              const entry = todo[next++];
+              setMapDlPct((m) => ({ ...m, [entry.id]: 0 }));
+              try {
+                const blob = await downloadMapImage(entry, (pct) => setMapDlPct((m) => (m[entry.id] === pct ? m : { ...m, [entry.id]: pct })));
+                const saved = await idbSetMapImageBlob(entry.id, blob);
+                if (saved) {
+                  cacheSet('harderver:' + entry.id, entry.imageUrl);
+                  setMaps((prev) => prev.map((m) => (m.id === entry.id ? { ...m, ver: entry.imageUrl, savedAt: Date.now() } : m)));
+                } else { failed++; }
+              } catch (e) { failed++; }
+              setMapDlPct((m) => { const n = { ...m }; delete n[entry.id]; return n; });
+            }
+          };
+          await Promise.all([worker(), worker(), worker()]);
+          clearTimeout(retryTimer);
+          if (failed > 0 && !ensureStopped) {
+            retryTimer = setTimeout(runEnsure, retryDelay);
+            retryDelay = Math.min(retryDelay * 2, 5 * 60 * 1000);
+          } else { retryDelay = 20000; }
+        } while (ensureAgain && !ensureStopped);
+      } finally { ensureRunning = false; }
+    };
+    const onForeground = () => { if (document.visibilityState === 'visible') runEnsure(); };
+    document.addEventListener('visibilitychange', onForeground);
+    window.addEventListener('online', runEnsure);
+    subs.push(() => { ensureStopped = true; clearTimeout(retryTimer); document.removeEventListener('visibilitychange', onForeground); window.removeEventListener('online', runEnsure); });
+
     const mapRef = db.ref('mapRecords');
     const mapH = mapRef.on('value', (snap) => {
       setHarderStatus('ok');
@@ -1500,24 +1603,9 @@ function App() {
         }));
         return [...others, ...linked];
       });
-      // 2) Download what is missing or changed, three at a time. A big or slow
-      //    map no longer holds up the others; each one opens as soon as it lands.
-      const todo = entries.filter((e) => cacheGet('harderver:' + e.id, null) !== e.imageUrl);
-      let next = 0;
-      const worker = async () => {
-        while (next < todo.length) {
-          const entry = todo[next++];
-          setMapDlPct((m) => ({ ...m, [entry.id]: 0 }));
-          try {
-            const blob = await downloadMapImage(entry, (pct) => setMapDlPct((m) => (m[entry.id] === pct ? m : { ...m, [entry.id]: pct })));
-            await idbSetMapImageBlob(entry.id, blob);
-            cacheSet('harderver:' + entry.id, entry.imageUrl);
-            setMaps((prev) => prev.map((m) => (m.id === entry.id ? { ...m, ver: entry.imageUrl } : m)));
-          } catch (e) { /* try again next time the list updates */ }
-          setMapDlPct((m) => { const n = { ...m }; delete n[entry.id]; return n; });
-        }
-      };
-      Promise.all([worker(), worker(), worker()]);
+      // 2) Make sure every map's picture is really saved on this iPad (see runEnsure above).
+      harderEntries = entries;
+      runEnsure();
     }, onErr);
     subs.push(() => mapRef.off('value', mapH));
 
@@ -1578,12 +1666,12 @@ function App() {
         for (const entry of entries) {
           const cacheKey = 'sharedver:' + entry.id;
           const knownVersion = cacheGet(cacheKey, null);
-          if (knownVersion === entry.imageUrl) continue; // already have this exact image cached
+          if (knownVersion === entry.imageUrl && await idbHasMapImage(entry.id)) continue; // already saved on this iPad
           try {
             const resp = await fetch(entry.imageUrl);
             const blob = await resp.blob();
-            await idbSetMapImageBlob(entry.id, blob);
-            cacheSet(cacheKey, entry.imageUrl);
+            const saved = await idbSetMapImageBlob(entry.id, blob);
+            if (saved) cacheSet(cacheKey, entry.imageUrl);
           } catch (e) {
             continue; // no signal right now, or a blocked fetch — try again next time this fires
           }
@@ -1594,7 +1682,7 @@ function App() {
             id: entry.id, name: entry.name, shared: true,
             imageWidth: entry.imageWidth, imageHeight: entry.imageHeight,
             geoCorners: entry.geoCorners, geoBBoxFraction: entry.geoBBoxFraction,
-            refPoints: [], addedAt: entry.addedAt,
+            refPoints: [], addedAt: entry.addedAt, savedAt: Date.now(),
           }));
           return [...localOnes, ...sharedOnes];
         });
@@ -1847,6 +1935,13 @@ function App() {
         </div>
       </div>
 
+      {storageProblem && (
+        <div style={{ position: 'absolute', top: 96, left: 10, right: 64, zIndex: 7, pointerEvents: 'none' }}>
+          <span className="text-xs rounded-lg px-2 py-1 inline-block" style={{ ...pill, color: '#E07A5F' }}>
+            ⚠ This iPad is out of storage — maps can't be saved. Free up space in iPad Settings › General › iPad Storage.
+          </span>
+        </div>
+      )}
       {/* Why-no-blue-dot note — only shows while there's no dot */}
       {!myPosition && currentMap && (
         <div style={{ position: 'absolute', top: 58, left: 10, right: 64, zIndex: 6, pointerEvents: 'none' }}>
