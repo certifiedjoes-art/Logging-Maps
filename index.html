@@ -292,6 +292,21 @@ async function idbGetMapImageBlob(mapId) {
     });
   } catch (e) { return null; }
 }
+// ---- Sharing a map between iPads (AirDrop) ----
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => { const u = String(r.result || ''); resolve(u.slice(u.indexOf(',') + 1)); };
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+function base64ToBlob(b64, type) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: type || 'image/jpeg' });
+}
 async function idbDeleteMapImageBlob(mapId) {
   try {
     const db = await idbOpenMapDB();
@@ -1197,7 +1212,7 @@ function FolderTile({ name, count, onOpen, children }) {
 }
 
 // ---------- Settings panel: manage maps, clear trail, units ----------
-function SettingsPanel({ harderStatus, mapDlPct, mapFolders, maps, onDeleteMap, onRenameMap, onSelectMap, selectedMapId, onCalibrate, trailPaused, onToggleTrailPaused, onClearTrail, unit, onSetUnit, authUser, onSignOut, onUploadShared, uploadingShared, uploadError, onClose }) {
+function SettingsPanel({ onShareMap, onImportMap, importMsg, harderStatus, mapDlPct, mapFolders, maps, onDeleteMap, onRenameMap, onSelectMap, selectedMapId, onCalibrate, trailPaused, onToggleTrailPaused, onClearTrail, unit, onSetUnit, authUser, onSignOut, onUploadShared, uploadingShared, uploadError, onClose }) {
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [confirmClearTrail, setConfirmClearTrail] = useState(false);
   const [showLogin, setShowLogin] = useState(false);
@@ -1227,7 +1242,14 @@ function SettingsPanel({ harderStatus, mapDlPct, mapFolders, maps, onDeleteMap, 
             <span className="font-display text-base font-bold flex-1">📁 {activeGroup.folder.name}</span>
           </div>
         ) : (
-          <h3 className="font-display text-sm font-bold mb-2">Maps on this iPad</h3>
+          <React.Fragment>
+            <h3 className="font-display text-sm font-bold mb-2">Maps on this iPad</h3>
+            <label className="block text-center rounded-lg py-2 mb-2 cursor-pointer text-xs font-semibold" style={{ background: COLORS.surface, color: COLORS.accent, border: `1px solid ${COLORS.accent}` }}>
+              📥 Import a map shared from another iPad
+              <input type="file" accept=".txt,text/plain" className="hidden" onChange={(e) => { if (e.target.files[0]) onImportMap(e.target.files[0]); e.target.value = ''; }} />
+            </label>
+            {importMsg && <p className="text-xs mb-2" style={{ color: COLORS.accent }}>{importMsg}</p>}
+          </React.Fragment>
         )}
         {harderStatus === 'denied' && (
           <p className="text-xs mb-2" style={{ color: '#E07A5F' }}>⚠️ Couldn't read maps from the Harder app (access not allowed yet). Your other maps are fine.</p>
@@ -1261,6 +1283,7 @@ function SettingsPanel({ harderStatus, mapDlPct, mapFolders, maps, onDeleteMap, 
                       </span>
                     </button>
                     <div className="flex gap-2 flex-shrink-0 items-center">
+                      {!(mapDlPct && mapDlPct[m.id] != null) && <button onClick={() => onShareMap(m)} className="text-xs underline" style={{ color: COLORS.accent }}>📤 Share</button>}
                       {!m.harder && <button onClick={() => { setRenamingId(m.id); setRenameText(m.name); }} className="text-xs underline" style={{ color: COLORS.accent }}>Rename</button>}
                       {m.harder ? (
                         <span className="text-xs" style={{ color: COLORS.inkDim }}>Managed in Harder app</span>
@@ -1520,6 +1543,7 @@ function App() {
   const [harderPins, setHarderPins] = useState(() => cacheGet('harderPins', []));
   const [harderLines, setHarderLines] = useState(() => cacheGet('harderLines', []));
   const [harderStatus, setHarderStatus] = useState('');
+  const [importMsg, setImportMsg] = useState('');
   const [mapDlPct, setMapDlPct] = useState({}); // mapId -> 0-100 while its picture is downloading
   const [mapFolders, setMapFolders] = useState(() => cacheGet('mapFolders', []));
   useEffect(() => { cacheSet('mapFolders', mapFolders); }, [mapFolders]);
@@ -1727,6 +1751,58 @@ function App() {
   useEffect(() => { cacheSet('trailPaused', trailPaused); }, [trailPaused]);
   useEffect(() => { cacheSet('unit', unit); }, [unit]);
 
+  // Share one map (picture, calibration, folder, and the admin pins/lines on it) as a single file
+  // through the iPad share sheet (AirDrop). The file carries the map's own id, so when the other iPad
+  // gets signal it sees the map is already saved and does not download it again.
+  const shareMap = async (m) => {
+    try {
+      const blob = await idbGetMapImageBlob(m.id);
+      if (!blob) { setImportMsg("This map's picture isn't saved on this iPad yet, so it can't be shared."); return; }
+      const pkg = {
+        format: 'harder-field-map', version: 1,
+        map: { id: m.id, name: m.name, imageWidth: m.imageWidth, imageHeight: m.imageHeight, geoCorners: m.geoCorners || null, geoBBoxFraction: m.geoBBoxFraction || null, refPoints: m.refPoints || [], addedAt: m.addedAt || null, folderId: m.folderId || null, harder: !!m.harder, shared: !!m.shared, ver: m.ver || null },
+        folder: (mapFolders || []).find((f) => f.id === m.folderId) || null,
+        pins: harderPins.filter((x) => x.mapId === m.id),
+        lines: harderLines.filter((x) => x.mapId === m.id),
+        imageType: blob.type || 'image/jpeg',
+        image: await blobToBase64(blob),
+      };
+      const safe = String(m.name || 'map').replace(/[^\w\- ]+/g, '').trim() || 'map';
+      const file = new File([JSON.stringify(pkg)], safe + '.harder-map.txt', { type: 'text/plain' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: m.name });
+      } else {
+        const url = URL.createObjectURL(file);
+        const a = document.createElement('a');
+        a.href = url; a.download = file.name; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      }
+      setImportMsg('');
+    } catch (e) {
+      if (e && e.name === 'AbortError') return; // they closed the share sheet
+      setImportMsg("Couldn't share the map. Try again.");
+    }
+  };
+  // Bring in a map file that another iPad shared (AirDrop → Files → pick it here).
+  const importSharedMap = async (file) => {
+    try {
+      const pkg = JSON.parse(await file.text());
+      if (!pkg || pkg.format !== 'harder-field-map' || !pkg.map || !pkg.map.id || !pkg.image) { setImportMsg("That file isn't a shared map."); return; }
+      const mp = pkg.map;
+      if (allMaps.some((m) => m.id === mp.id) && await idbHasMapImage(mp.id)) { setImportMsg(`"${mp.name}" is already on this iPad.`); return; }
+      const saved = await idbSetMapImageBlob(mp.id, base64ToBlob(pkg.image, pkg.imageType));
+      if (!saved) { setImportMsg('Not enough storage on this iPad to save the map.'); return; }
+      // Mark it as the same picture the cloud has, so it is not downloaded again later.
+      if (mp.ver) cacheSet((mp.shared ? 'sharedver:' : 'harderver:') + mp.id, mp.ver);
+      setMaps((prev) => [...prev.filter((m) => m.id !== mp.id), { ...mp, savedAt: Date.now() }]);
+      if (pkg.folder && pkg.folder.id) setMapFolders((prev) => (prev.some((f) => f.id === pkg.folder.id) ? prev : [...prev, pkg.folder]));
+      if (Array.isArray(pkg.pins) && pkg.pins.length) setHarderPins((prev) => [...prev.filter((x) => !pkg.pins.some((y) => y.id === x.id)), ...pkg.pins]);
+      if (Array.isArray(pkg.lines) && pkg.lines.length) setHarderLines((prev) => [...prev.filter((x) => !pkg.lines.some((y) => y.id === x.id)), ...pkg.lines]);
+      setImportMsg(`"${mp.name}" added.`);
+    } catch (e) {
+      setImportMsg("Couldn't read that file.");
+    }
+  };
   const deleteMap = async (mapId) => {
     await idbDeleteMapImageBlob(mapId);
     const next = allMaps.filter((m) => m.id !== mapId);
@@ -2048,6 +2124,9 @@ function App() {
       )}
       {showSettings && (
         <SettingsPanel
+          onShareMap={shareMap}
+          onImportMap={importSharedMap}
+          importMsg={importMsg}
           mapDlPct={mapDlPct}
           harderStatus={harderStatus}
           mapFolders={mapFolders}
