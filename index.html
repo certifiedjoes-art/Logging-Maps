@@ -555,7 +555,7 @@ async function renderPdfFirstPageToBlob(file) {
 const PIN_TYPES = {
   hazard: { label: 'Hazard', icon: '⚠️', color: '#E07A5F' },
   wetland: { label: 'Wet Land', icon: '💧', color: '#5C8AA8' },
-  leftoverTrees: { label: 'Leftover Trees', icon: '🌲', color: '#6FAE72' },
+  leftoverTrees: { label: 'Left Behind Trees', icon: '🌲', color: '#6FAE72' },
   accident: { label: 'Accident / Incident', icon: '🚨', color: '#D14848' },
   other: { label: 'Other', icon: '📍', color: '#9B8AA8' },
 };
@@ -1639,7 +1639,7 @@ function App() {
     }, () => {});
     subs.push(() => folderRef.off('value', folderH));
 
-    const PUB_PINS = ['hazard', 'wetland', 'accident'];
+    const PUB_PINS = ['hazard', 'wetland', 'accident', 'leftoverTrees'];
     const PUB_LINES = ['road', 'skidTrail', 'cutblockBoundary', 'route'];
     const pinRef = db.ref('mapPinRecords');
     const pinH = pinRef.on('value', (snap) => {
