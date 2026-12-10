@@ -552,11 +552,24 @@ async function renderPdfFirstPageToBlob(file) {
   return { blob, width: canvas.width, height: canvas.height, geoData };
 }
 
+// Drawn icon for pin types that have no matching emoji (machine ruts).
+const RUTS_PATH = 'M-4 -7C-1.5 -4 -6.5 -1 -4 2C-2.5 4 -3 5.5 -4 7M4 -7C6.5 -4 1.5 -1 4 2C5.5 4 5 5.5 4 7';
+function PinIcon({ def }) {
+  if (!def.drawn) return <span>{def.icon}</span>;
+  return (
+    <svg viewBox="-12 -12 24 24" width="20" height="20" style={{ flexShrink: 0 }}>
+      <circle r="11" fill={def.color} stroke="#fff" strokeWidth="1.75" />
+      <path d={RUTS_PATH} fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 const PIN_TYPES = {
   hazard: { label: 'Hazard', icon: '⚠️', color: '#E07A5F' },
   wetland: { label: 'Wet Land', icon: '💧', color: '#5C8AA8' },
   leftoverTrees: { label: 'Left Behind Trees', icon: '🌲', color: '#6FAE72' },
   accident: { label: 'Accident / Incident', icon: '🚨', color: '#D14848' },
+  ruts: { label: 'Machine Ruts', drawn: true, color: '#7A4E2B' },
   other: { label: 'Other', icon: '📍', color: '#9B8AA8' },
 };
 const LINE_TYPES = {
@@ -884,7 +897,9 @@ function MapCanvas({ viewportRef, viewBoxWidth, viewBoxHeight, backgroundImageUr
         return (
           <g key={pin.id} transform={`translate(${pin.x}, ${pin.y})`} onClick={(e) => { e.stopPropagation(); if (!anyDrawMode) onPinTap(pin.id); }} style={{ cursor: anyDrawMode ? 'crosshair' : 'pointer' }}>
             <circle r="12" fill={def.color} stroke="#fff" strokeWidth="2" />
-            <text textAnchor="middle" y="5" fontSize="13">{def.icon}</text>
+            {def.drawn
+              ? <path d={RUTS_PATH} fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
+              : <text textAnchor="middle" y="5" fontSize="13">{def.icon}</text>}
           </g>
         );
       })}
@@ -913,7 +928,7 @@ function MapPinForm({ onSubmit, onCancel }) {
           {Object.entries(PIN_TYPES).map(([key, def]) => (
             <button key={key} onClick={() => setType(key)} className="rounded-lg px-3 py-3 text-sm font-semibold flex items-center justify-center gap-2"
               style={{ background: type === key ? def.color : COLORS.surfaceRaised, color: type === key ? '#fff' : COLORS.ink, border: `1px solid ${COLORS.line}` }}>
-              <span>{def.icon}</span>{def.label}
+              <PinIcon def={def} />{def.label}
             </button>
           ))}
         </div>
@@ -933,7 +948,7 @@ function MapPinDetail({ pin, onDelete, onClose }) {
     <div style={{ position: 'fixed', inset: 0, zIndex: 150, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'flex-end' }}>
       <div className="w-full p-5" style={{ background: COLORS.bg, borderRadius: '16px 16px 0 0', border: `2px solid ${COLORS.line}`, borderBottom: 'none' }}>
         <div className="flex items-center justify-between mb-3">
-          <h2 className="font-display text-lg font-bold flex items-center gap-2"><span>{def.icon}</span>{def.label}</h2>
+          <h2 className="font-display text-lg font-bold flex items-center gap-2"><PinIcon def={def} />{def.label}</h2>
           <button onClick={onClose} className="text-2xl" style={{ color: COLORS.inkDim }}>✕</button>
         </div>
         {pin.note && <p className="text-sm mb-3">{pin.note}</p>}
@@ -1639,7 +1654,7 @@ function App() {
     }, () => {});
     subs.push(() => folderRef.off('value', folderH));
 
-    const PUB_PINS = ['hazard', 'wetland', 'accident', 'leftoverTrees'];
+    const PUB_PINS = ['hazard', 'wetland', 'accident', 'leftoverTrees', 'ruts'];
     const PUB_LINES = ['road', 'skidTrail', 'cutblockBoundary', 'route'];
     const pinRef = db.ref('mapPinRecords');
     const pinH = pinRef.on('value', (snap) => {
