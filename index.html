@@ -896,10 +896,14 @@ function MapCanvas({ viewportRef, viewBoxWidth, viewBoxHeight, backgroundImageUr
         const def = PIN_TYPES[pin.type] || PIN_TYPES.other;
         return (
           <g key={pin.id} transform={`translate(${pin.x}, ${pin.y})`} onClick={(e) => { e.stopPropagation(); if (!anyDrawMode) onPinTap(pin.id); }} style={{ cursor: anyDrawMode ? 'crosshair' : 'pointer' }}>
-            <circle r="12" fill={def.color} stroke="#fff" strokeWidth="2" />
+            {/* Unseen larger circle so the small pin is still easy to tap */}
+            <circle r="13" fill="transparent" />
+            <g opacity="0.7">
+            <circle r="7" fill={def.color} stroke="#fff" strokeWidth="1.25" />
             {def.drawn
-              ? <path d={RUTS_PATH} fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
-              : <text textAnchor="middle" y="5" fontSize="13">{def.icon}</text>}
+              ? <path d={RUTS_PATH} transform="scale(0.64)" fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" />
+              : <text textAnchor="middle" y="3" fontSize="8">{def.icon}</text>}
+            </g>
           </g>
         );
       })}
